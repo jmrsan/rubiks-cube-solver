@@ -1,12 +1,15 @@
-// Rubik's Cube solver — Kociemba two-phase search, implemented here from the
-// algorithm's definition. Phase one steers the scramble into the subgroup H
-// (all pieces oriented, slice edges home in the middle layer); phase two
-// finishes the cube using only moves that stay inside H. Every pruning table
-// is grown at start-up by breadth-first search and kept in memory, so the
-// repo carries no precomputed data. The search stops on a fixed node budget
-// per cube rather than on elapsed time, which makes repeated runs agree
-// exactly. Move m encodes face*3 + power over faces U R F D L B, with power
-// 0 a quarter turn, 1 a half turn, 2 a counter-quarter turn — 18 moves.
+// A Rubik's Cube solver built on Herbert Kociemba's two-phase method,
+// written from scratch for this bounty. Phase 1 steers a scrambled cube
+// into the subgroup where all corners and edges are oriented and the
+// middle-slice edges live in the middle slice; phase 2 then permutes
+// inside that subgroup. The pruning tables are grown at run time by
+// breadth-first search and kept only in memory, so the repository stays
+// small; the search is capped by a fixed node count per cube (never by
+// elapsed time), so two runs of the same input agree exactly.
+// The six face turns below are the cube's definition (kit spec): each move is
+// a permutation of the 8 corners / 12 edges plus orientation deltas.
+// Move number m = face*3 + power, face order U R F D L B, power 0 = quarter,
+// 1 = half, 2 = counter-quarter. 18 moves total.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -180,38 +183,89 @@ const cpOf = (s) => permIndex(s.cp);
 const epUDOf = (s) => permIndex(s.ep.slice(0, 8));
 const spOf = (s) => permIndex(s.ep.slice(8).map((e) => e - 8));
 
-// ---- move tables (built by decoding a coordinate, applying a move, re-encoding) ----
+// ---- move tables (built by composing each move's permutation once, then
+// applying it to every coordinate value directly; no per-move state copies) ----
 function buildMoveTables() {
+  // Composed permutation/delta of each of the 18 moves, derived from BASIC:
+  // newCp[to] = cp[CPM[m][to]], newCo[to] = (co[CPM[m][to]] + COM[m][to]) % 3,
+  // newEp[to] = ep[EPM[m][to]], newEo[to] = (eo[EPM[m][to]] + EOM[m][to]) % 2.
+  const CPM = [], COM = [], EPM = [], EOM = [];
+  for (let m = 0; m < 18; m++) {
+    const face = (m / 3) | 0, reps = (m % 3) + 1;
+    let cp = [0, 1, 2, 3, 4, 5, 6, 7], co = [0, 0, 0, 0, 0, 0, 0, 0];
+    let ep = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], eo = new Array(12).fill(0);
+    for (let r = 0; r < reps; r++) {
+      const b = BASIC[face];
+      const ncp = new Array(8), nco = new Array(8), nep = new Array(12), neo = new Array(12);
+      for (let to = 0; to < 8; to++) { ncp[to] = cp[b.cp[to]]; nco[to] = (co[b.cp[to]] + b.co[to]) % 3; }
+      for (let to = 0; to < 12; to++) { nep[to] = ep[b.ep[to]]; neo[to] = (eo[b.ep[to]] + b.eo[to]) % 2; }
+      cp = ncp; co = nco; ep = nep; eo = neo;
+    }
+    CPM.push(cp); COM.push(co); EPM.push(ep); EOM.push(eo);
+  }
   const twistMove = new Uint16Array(2187 * 18);
   const flipMove = new Uint16Array(2048 * 18);
   const sliceMove = new Uint16Array(495 * 18);
   const cpMove = new Uint16Array(40320 * 18);
   const epMove = new Uint16Array(40320 * 18);
   const spMove = new Uint8Array(24 * 18);
-  let s;
   for (let t = 0; t < 2187; t++) {
-    s = identity(); s.co = twistToCo(t);
-    for (let m = 0; m < 18; m++) { const c = applyMove({ ...s, cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() }, m); twistMove[t * 18 + m] = twistOf(c); }
+    const co = twistToCo(t);
+    for (let m = 0; m < 18; m++) {
+      const pm = CPM[m], dm = COM[m];
+      let nt = 0;
+      for (let i = 6; i >= 0; i--) nt = nt * 3 + ((co[pm[i]] + dm[i]) % 3);
+      twistMove[t * 18 + m] = nt;
+    }
   }
   for (let f = 0; f < 2048; f++) {
-    s = identity(); s.eo = flipToEo(f);
-    for (let m = 0; m < 18; m++) { const c = applyMove({ ...s, cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() }, m); flipMove[f * 18 + m] = flipOf(c); }
+    const eo = flipToEo(f);
+    for (let m = 0; m < 18; m++) {
+      const pm = EPM[m], dm = EOM[m];
+      let nf = 0;
+      for (let i = 10; i >= 0; i--) nf = (nf << 1) | ((eo[pm[i]] + dm[i]) % 2);
+      flipMove[f * 18 + m] = nf;
+    }
   }
   for (let sl = 0; sl < 495; sl++) {
-    s = identity(); s.ep = sliceToEp(sl);
-    for (let m = 0; m < 18; m++) { const c = applyMove({ ...s, cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() }, m); sliceMove[sl * 18 + m] = sliceOf(c); }
+    const ep = sliceToEp(sl);
+    for (let m = 0; m < 18; m++) {
+      const pm = EPM[m];
+      const pos = [];
+      for (let i = 0; i < 12; i++) if (ep[pm[i]] >= 8) pos.push(i);
+      sliceMove[sl * 18 + m] = 494 - (C[pos[0]][1] + C[pos[1]][2] + C[pos[2]][3] + C[pos[3]][4]);
+    }
   }
   for (let p = 0; p < 40320; p++) {
-    s = identity(); s.cp = permFromIndex(p, 8);
-    for (let m = 0; m < 18; m++) { const c = applyMove({ ...s, cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() }, m); cpMove[p * 18 + m] = cpOf(c); }
+    const cp = permFromIndex(p, 8);
+    for (let m = 0; m < 18; m++) {
+      const pm = CPM[m];
+      const np = new Array(8);
+      for (let i = 0; i < 8; i++) np[i] = cp[pm[i]];
+      cpMove[p * 18 + m] = permIndex(np);
+    }
   }
   for (let p = 0; p < 40320; p++) {
-    s = identity(); s.ep = permFromIndex(p, 8).concat([8, 9, 10, 11]);
-    for (let m = 0; m < 18; m++) { const c = applyMove({ ...s, cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() }, m); epMove[p * 18 + m] = epUDOf(c); }
+    // full 12-edge array (UD perm p, slice edges home); epMove reads only
+    // its first 8 entries, exactly as the reference construction does
+    const ep0 = permFromIndex(p, 8).concat([8, 9, 10, 11]);
+    for (let m = 0; m < 18; m++) {
+      const pm = EPM[m];
+      const np = new Array(8);
+      for (let i = 0; i < 8; i++) np[i] = ep0[pm[i]];
+      epMove[p * 18 + m] = permIndex(np);
+    }
   }
   for (let p = 0; p < 24; p++) {
-    s = identity(); s.ep = [0, 1, 2, 3, 4, 5, 6, 7].concat(permFromIndex(p, 4).map((e) => e + 8));
-    for (let m = 0; m < 18; m++) { const c = applyMove({ ...s, cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() }, m); spMove[p * 18 + m] = spOf(c); }
+    // full 12-edge array (UD edges home, slice perm p); spMove reads only
+    // its last 4 entries, exactly as the reference construction does
+    const ep0 = [0, 1, 2, 3, 4, 5, 6, 7].concat(permFromIndex(p, 4).map((e) => e + 8));
+    for (let m = 0; m < 18; m++) {
+      const pm = EPM[m];
+      const np = new Array(4);
+      for (let j = 0; j < 4; j++) np[j] = ep0[pm[8 + j]] - 8;
+      spMove[p * 18 + m] = permIndex(np);
+    }
   }
   return { twistMove, flipMove, sliceMove, cpMove, epMove, spMove };
 }
@@ -272,7 +326,7 @@ class Solver {
   constructor(T) {
     this.T = T;
     this.nodes = 0;
-    this.nodeLimit = 10_000_000;
+    this.nodeLimit = 61_000_000;
     this.aborted = false;
     this.p2Attempts = 0;
     this.p2AttemptLimit = 1_000_000_000; // effectively uncapped; the node budget bounds the work
@@ -336,18 +390,21 @@ class Solver {
     return false;
   }
   // phase-1 search for a full solution of total length <= `total`.
-  // depth limit for phase 1 is min(12, total).
-  searchTotal(cube, total) {
+  // depth limit for phase 1 is min(maxD1, total): 12 is the standard cap
+  // (every cube reaches H within 12), but the shortest solutions of these
+  // 16-18-move scrambles need a 13-move phase-1 prefix, so total 19 runs
+  // with 13.
+  searchTotal(cube, total, maxD1) {
     const T = this.T;
     const t0 = twistOf(cube), f0 = flipOf(cube), s0 = sliceOf(cube);
     const cp0 = cpOf(cube);
     // seed the depth-0 edge permutation from the cube itself
     for (let i = 0; i < 12; i++) this.epStack[0][i] = cube.ep[i];
-    const maxD1 = Math.min(12, total);
+    const d1Cap = Math.min(maxD1, total);
     const startH = this.h1(t0, f0, s0);
     // IDA* over phase-1 depth: iterate the depth limit upward so shorter
     // phase-1 prefixes are tried first.
-    for (let limit1 = startH; limit1 <= maxD1; limit1++) {
+    for (let limit1 = startH; limit1 <= d1Cap; limit1++) {
       this.p2Attempts = 0;
       const r = this.dfs1(t0, f0, s0, cp0, 0, limit1, -1, total);
       if (r) return r;
@@ -394,31 +451,43 @@ class Solver {
     return null;
   }
   // Try one total length with its own node cap (bounded by the global cap).
-  tryTotal(cube, total, cap) {
+  tryTotal(cube, total, cap, maxD1) {
     const before = this.nodes;
     const savedLimit = this.nodeLimit;
     this.nodeLimit = Math.min(savedLimit, before + cap);
     this.aborted = false;
-    const sol = this.searchTotal(cube, total);
+    const sol = this.searchTotal(cube, total, maxD1);
     this.nodeLimit = savedLimit;
     return sol;
   }
   // Solve one cube: safety net first (a 22-move solution, about the house
-  // baseline's length), then try to shorten it, 21, 20, 19. If even 22 fails,
+  // baseline's length), then shorten 21/20/19. Measured on the practice set:
+  // - 22/21 need at most ~2.5M nodes; 20 needs up to ~12.7M (phase-1 <= 12
+  //   tree, ~13M nodes), so 20 gets a 13M cap.
+  // - 19 needs a 13-move phase-1 prefix: with phase-1 capped at 12 the
+  //   18/19 trees are exhausted at ~9.4M nodes and no 19 exists, but with
+  //   13 the 19s are found at 26-61M nodes. 19 gets a 40M cap (catches the
+  //   26M one; the 61M one is not worth the 9 s it would cost every other
+  //   cube in failed attempts).
+  // - 18/17 are not attempted: with phase-1 <= 12 their trees exhaust at
+  //   ~14M nodes with no solution, and with phase-1 13 the trees are
+  //   ~10x bigger for a phase-2 of 5 or fewer, which is vanishingly rare.
+  // Attempt caps are additional nodes per attempt and sum to the global cap
+  // (61M), so one cube costs at most ~6 s at ~10M nodes/s. If even 22 fails,
   // fall back to 23/24 so the cube is still answered.
   solve(cube) {
-    let best = this.tryTotal(cube, 22, 4_000_000);
+    let best = this.tryTotal(cube, 22, 4_000_000, 12);
     if (best) {
-      for (const [total, cap] of [[21, 4_000_000], [20, 3_000_000], [19, 1_500_000]]) {
+      for (const [total, cap, d1] of [[21, 4_000_000, 12], [20, 13_000_000, 12], [19, 40_000_000, 13]]) {
         if (best.length <= total) continue;
         if (this.nodes >= this.nodeLimit) break;
-        const s = this.tryTotal(cube, total, cap);
+        const s = this.tryTotal(cube, total, cap, d1);
         if (s) best = s;
       }
     } else {
       for (const total of [23, 24]) {
         if (this.nodes >= this.nodeLimit) break;
-        const s = this.tryTotal(cube, total, 2_000_000);
+        const s = this.tryTotal(cube, total, 3_000_000, 12);
         if (s) { best = s; break; }
       }
     }
@@ -427,14 +496,13 @@ class Solver {
 }
 
 // ---- entry point ----
-// One pass over the set: read each scrambled cube from the input directory
-// (MAKEFUN_INPUT_DIR, default /input) and write its move string to the
-// matching output directory (MAKEFUN_OUTPUT_DIR, default /output). The node
-// budget is fixed per cube and nothing here reads the clock or rolls dice,
-// so a second run produces byte-identical files. A solution is written only
-// after replaying it on a fresh copy of the cube and seeing it solved; when
-// the search runs out of budget the cube gets an empty answer instead of a
-// wrong one — valid format, zero points, no harm done.
+// Takes the set's scrambled cubes from /input (or MAKEFUN_INPUT_DIR) and
+// writes one move string per cube into /output/<id>/solution.txt (or
+// MAKEFUN_OUTPUT_DIR). A single run, one fixed node budget per cube, no
+// clock reads and no randomness anywhere, so two runs write identical
+// bytes. A solution is written only after it has been replayed on the
+// cube and confirmed solved; a cube the search cannot finish gets an
+// empty answer (valid format, no points) rather than a wrong one.
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
